@@ -213,8 +213,8 @@ class RGBFire:
 
 class Judge:
     """화면을 두 구역으로 나눠 판정한다.
-      가운데(ROI) : 절대온도(45 · 70°C)  +  바깥 배경보다 10°C 이상 뜨거우면 과열
-      바깥        : 절대온도만
+      가운데(ROI) : 바깥 배경보다 10°C 이상 뜨거우면 과열 (절대온도·상승 속도 조건은 끔, --warn · --rise 로 다시 켤 수 있음)
+      화재 확정   : 어디서든 70°C 이상 픽셀이 붙어 있을 때
     """
 
     def __init__(self, a, hz):
@@ -236,8 +236,9 @@ class Judge:
         outside = ~inside
         bg = float(np.median(f[outside])) if outside.any() else float(np.median(f))   # 배경 = 바깥 중앙값
 
-        # 과열 픽셀 : 어디서든 50°C 이상  +  가운데는 배경보다 10°C 이상도
-        warn_mask = f >= a.warn
+        # 과열 픽셀 : 가운데(ROI)에서 배경보다 delta_warn(10°C) 이상 뜨거운 곳.
+        # 절대온도 조건은 --warn 0 이면 끔 (--warn 45 처럼 주면 어디서든 그 온도 이상도 과열)
+        warn_mask = (f >= a.warn) if a.warn > 0 else np.zeros(f.shape, bool)
         warn_mask |= inside & (f - bg >= a.delta_warn)
         # 화재 픽셀 : 어디서든 70°C 이상  (+ --delta-fire 를 주면 가운데는 배경보다 그만큼 이상도)
         fire_mask = f >= a.fire
@@ -259,7 +260,8 @@ class Judge:
         blob = int(stats[1:, cv2.CC_STAT_AREA].max()) if n > 1 else 0
 
         # 화면에 그릴 박스 : 과열 픽셀 덩어리마다 하나 (화재 픽셀이 있으면 빨강)
-        wn, wlab, wstats, _ = cv2.connectedComponentsWithStats(warn_mask.astype(np.uint8), connectivity=8)
+        # (화재 픽셀도 포함: 절대온도 과열 조건을 꺼도 ROI 밖의 불꽃에 박스가 그려지도록)
+        wn, wlab, wstats, _ = cv2.connectedComponentsWithStats((warn_mask | fire_mask).astype(np.uint8), connectivity=8)
         boxes = []
         for i in range(1, wn):
             bx, by, bw, bh, _ = (int(v) for v in wstats[i])
@@ -272,7 +274,7 @@ class Judge:
         self.streak = self.streak + 1 if blob >= a.min_pixels else 0
         if self.streak >= a.hold:
             state = "FIRE_SUSPECT"
-        elif warn_mask.any() or (rise >= a.rise and mx >= a.rise_min):
+        elif warn_mask.any() or (a.rise > 0 and rise >= a.rise and mx >= a.rise_min):   # 상승 속도 조건은 --rise 0 이면 끔
             state = "OVERHEAT"
         else:
             state = "NORMAL"
@@ -1177,12 +1179,14 @@ def main(a):
     judge = Judge(a, a.hz)
     confirm = FireConfirm(a.rgb_window, a.rgb_min_hits)
     rec, last_state, last_pub, t_start = [], None, 0.0, time.time()
-    print(f"입력 {a.source} | {a.hz}Hz | 과열 {a.warn}°C 또는 +{a.rise}°C/s | "
+    warn_txt = f"절대 {a.warn}°C 이상 또는 " if a.warn > 0 else ""
+    rise_txt = f" 또는 +{a.rise}°C/s" if a.rise > 0 else ""
+    print(f"입력 {a.source} | {a.hz}Hz | 과열 {warn_txt}배경 +{a.delta_warn}°C(가운데 구역){rise_txt} | "
           f"화재 확정(상태 2) {a.fire}°C 이상 {a.min_pixels}픽셀 × {a.hold}프레임 | 단계 올림 {a.confirm_sec}초 유지 | "
           f"RGB 확인 {'켬' if rgb else '끔'}")
     if a.roi:
         extra = f" · 화재 Δ{a.delta_fire}°C" if a.delta_fire > 0 else ""
-        print(f"가운데 구역 {a.roi} : 절대온도 + 배경보다 {a.delta_warn}°C 이상{extra} | 바깥 : 절대온도만")
+        print(f"가운데 구역 {a.roi} : 배경보다 {a.delta_warn}°C 이상{extra} | 절대온도 과열 조건 {'끔' if a.warn <= 0 else str(a.warn) + '°C'}")
     else:
         print("구역 없음 : 화면 전체를 절대온도로 판정")
 
@@ -1272,13 +1276,13 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description="MLX90640 열화상 과열/화재 징후 판단")
     p.add_argument("--source", default="sim", help="mlx / sim / 저장한 .npy 파일")
     p.add_argument("--hz", type=int, default=16, choices=[1, 2, 4, 8, 16], help="센서 갱신 속도")
-    p.add_argument("--warn", type=float, default=50.0, help="과열 징후 온도(°C)")
+    p.add_argument("--warn", type=float, default=0.0, help="과열 징후 절대온도(°C). 0 = 끔 (배경 대비 조건만 사용)")
     p.add_argument("--fire", type=float, default=70.0, help="화재 확정(상태 2) 픽셀 온도(°C)")
     p.add_argument("--min-pixels", type=int, default=3, help="화재 의심: 붙어 있는 뜨거운 픽셀 수")
     p.add_argument("--hold", type=int, default=1, help="화재 의심: 연속 프레임 수 (시간 확인은 --confirm-sec)")
     p.add_argument("--confirm-sec", type=float, default=1.0,
                    help="단계를 올리기 전에 조건이 이어져야 하는 시간(초). 0 = 끔")
-    p.add_argument("--rise", type=float, default=3.0, help="과열 징후: 최고온도 상승 속도(°C/초)")
+    p.add_argument("--rise", type=float, default=0.0, help="과열 징후: 최고온도 상승 속도(°C/초). 0 = 끔")
     p.add_argument("--rise-window", type=float, default=3.0, help="상승 속도를 재는 구간(초)")
     p.add_argument("--rise-min", type=float, default=40.0, help="상승 속도 조건은 최고온도가 이 값 이상일 때만")
     p.add_argument("--roi", type=parse_roi, default="10,8,16,15",
@@ -1336,7 +1340,7 @@ if __name__ == "__main__":
     p.add_argument('--arduino', default='auto', help="USB 아두이노 포트. auto(자동) / /dev/ttyUSB0 / none(끔)")
     p.add_argument('broker', nargs='?', help='브로커 IP (생략하면 192.168.20.104)')
     p.set_defaults(source='mlx', hz=4, web=8081, fusion=True, match_view=True, mqtt='192.168.20.104',
-                   warn=45., fire=70., delta_warn=12., roi=parse_roi('18,6,21,17'),
+                   warn=0., rise=0., fire=70., delta_warn=10., roi=parse_roi('18,6,21,17'),
                    baseline_x_mm=20., baseline_y_mm=0., depth_m=0.5, offset_x=10.)
     a=p.parse_args()
     if a.broker: a.mqtt=a.broker
