@@ -7,6 +7,12 @@
 #  - 판정 로직은 원본 그대로
 #  - 통신 추가: 아두이노(USB 시리얼)에 R/G/1 신호, 서버(MQTT)에 판정 결과와 문 상태
 #    (아두이노나 서버가 연결 안 돼 있어도 키오스크는 그대로 동작한다)
+# [2026-12-02 수정]
+#  - 입력 크기는 모델 파일에서 자동으로 읽음 (모델 바꿀 때 WEIGHTS 한 줄만 수정)
+#  - 끊김 해결: 탐지를 별도 스레드(DetectWorker)로 분리
+#      화면은 33ms마다 계속 갱신 / 탐지는 끝나는 대로 최신 프레임으로 반복
+#      판정 로직(judge)은 '새 탐지 결과가 나왔을 때만' 실행 → 판정 기준은 원본과 같음
+#  - 화면 디자인, 판정 기준, 아두이노/MQTT 통신은 그대로
 # 설치: sudo apt install python3-pyqt5 python3-opencv python3-serial
 #       pip install onnxruntime paho-mqtt   (가상환경 안에서)
 # ============================================
@@ -27,6 +33,7 @@ if sys.platform.startswith('linux'):
 import onnxruntime as ort
 import time
 import json
+import threading
 from pathlib import Path
 from datetime import datetime
 import cv2
@@ -39,9 +46,10 @@ CAMERA_ROTATE = 90                  # 카메라를 돌려 달았을 때 영상 �
                                     # 사람이 옆으로 누워 보이면 90 <-> 270 으로 바꾸기
 FULLSCREEN = True                   # 터치 디스플레이에 꽉 차게 (False면 720x1280 창)
 WINDOW_SIZE = (720, 1280)           # FULLSCREEN=False 일 때 창 크기 (노트북 테스트용)
-WEIGHTS = 'best_int8.onnx'          # 이 파일과 같은 폴더에 둔다
+WEIGHTS = 'best_int8.onnx'          # 키오스크는 416 모델이 빠르고 정확 (640 'C_640_int8.onnx'는 가까운 사람에겐 장점 없고 2배 느림)
 DEVICE = 'cpu'
-IMG_SIZE = 416
+IMG_SIZE = None                     # None이면 모델 파일에서 자동으로 읽음 (C_640 → 640, best_int8 → 416)
+ONNX_THREADS = 4                    # 라즈베리파이 4는 코어 4개
 CONF = 0.20
 INSPECTION_SECONDS = 3.0
 FAIL_DISPLAY_SECONDS = 2.0
@@ -98,31 +106,40 @@ def save_result(pair):
     write_json(RESULTS_JSON, records)
     print('Result saved:', RESULTS_JSON, flush=True)
 
-if SAVE_CONFIG_JSON:
+# ---------- ONNX 모델 (model.predict 대신) ----------
+NAMES = {0: 'helmet', 1: 'no_helmet', 2: 'vest', 3: 'no_vest', 4: 'person'}  # 모델에 저장된 클래스
+IOU = 0.45                                   # 겹친 박스 정리 기준 (ultralytics 기본값과 같음)
+_opts = ort.SessionOptions()
+_opts.intra_op_num_threads = ONNX_THREADS
+session = ort.InferenceSession(str(Path(__file__).resolve().parent / WEIGHTS), _opts,
+                               providers=['CPUExecutionProvider'])
+INPUT_NAME = session.get_inputs()[0].name
+_meta = session.get_modelmeta().custom_metadata_map          # Ultralytics가 모델 안에 넣어둔 정보
+if 'names' in _meta:
+    import ast
+    NAMES = {int(k): v for k, v in ast.literal_eval(_meta['names']).items()}
+if IMG_SIZE is None:
+    _h = session.get_inputs()[0].shape[2]                     # [1, 3, H, W]
+    IMG_SIZE = int(_h) if isinstance(_h, int) else 640
+print('Model:', WEIGHTS, '| input', IMG_SIZE, '| Classes:', NAMES, flush=True)
+
+if SAVE_CONFIG_JSON:                         # (모델 정보를 읽은 뒤에 저장하도록 위치만 옮김)
     try:
         save_config()
     except (OSError, ValueError) as exc:
         print('Config save error:', exc, flush=True)
 
-# ---------- ONNX 모델 (model.predict 대신) ----------
-NAMES = {0: 'helmet', 1: 'no_helmet', 2: 'vest', 3: 'no_vest', 4: 'person'}  # 모델에 저장된 클래스
-IOU = 0.45                                   # 겹친 박스 정리 기준 (ultralytics 기본값과 같음)
-session = ort.InferenceSession(str(Path(__file__).resolve().parent / WEIGHTS),
-                               providers=['CPUExecutionProvider'])
-INPUT_NAME = session.get_inputs()[0].name
-print('Classes:', NAMES)
-
 def detect(frame):
     """사진(BGR) -> [(이름, (x1,y1,x2,y2), 점수), ...]  (원본의 model.predict 결과와 같은 모양)"""
     h, w = frame.shape[:2]
-    s = min(IMG_SIZE / w, IMG_SIZE / h)                  # 비율 유지하며 416에 맞추기
+    s = min(IMG_SIZE / w, IMG_SIZE / h)                  # 비율 유지하며 IMG_SIZE에 맞추기
     nw, nh = int(round(w * s)), int(round(h * s))
     px, py = (IMG_SIZE - nw) // 2, (IMG_SIZE - nh) // 2
     canvas = np.full((IMG_SIZE, IMG_SIZE, 3), 114, np.uint8)   # 남는 곳은 회색
     canvas[py:py + nh, px:px + nw] = cv2.resize(frame, (nw, nh))
     x = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)[None].astype(np.float32) / 255.0
 
-    pred = session.run(None, {INPUT_NAME: x})[0][0].T    # [3549, 9] = 박스 4 + 클래스 점수 5
+    pred = session.run(None, {INPUT_NAME: x})[0][0].T    # [후보 수, 9] = 박스 4 + 클래스 점수 5 (416: 3549개, 640: 8400개)
     scores = pred[:, 4:]
     cls, conf = scores.argmax(1), scores.max(1)
     keep = conf >= CONF
@@ -138,6 +155,61 @@ def detect(frame):
             x2 = int(np.clip((bx + bw - px) / s, 0, w)); y2 = int(np.clip((by + bh - py) / s, 0, h))
             detections.append((NAMES[int(c)], (x1, y1, x2, y2), float(conf[idx][k])))
     return detections
+
+# ---------- 탐지 스레드 (끊김 해결) ----------
+class DetectWorker:
+    """탐지를 화면과 따로 돌린다.
+    화면(QTimer)은 33ms마다 최신 프레임을 submit() 하고, take()로 새 결과가 있는지만 확인한다.
+    이 스레드는 탐지가 끝나는 대로 가장 최근 프레임 하나를 가져와 다시 탐지한다 (밀린 프레임은 버림).
+    onnxruntime은 계산하는 동안 파이썬을 붙잡지 않아서 화면이 멈추지 않는다."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.frame, self.frame_id = None, 0
+        self.result, self.result_new = None, False
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def submit(self, frame):
+        with self.lock:
+            self.frame, self.frame_id = frame, self.frame_id + 1
+
+    def take(self):
+        """새 탐지 결과가 있으면 돌려주고, 없으면 None"""
+        with self.lock:
+            if not self.result_new:
+                return None
+            self.result_new = False
+            return self.result
+
+    def _loop(self):
+        last_id, n, t0, ms = 0, 0, time.monotonic(), 0.0
+        while self.running:
+            with self.lock:
+                frame, fid = self.frame, self.frame_id
+            if frame is None or fid == last_id:
+                time.sleep(0.005)
+                continue
+            last_id = fid
+            t = time.monotonic()
+            try:
+                dets = detect(frame)
+            except Exception as exc:
+                print('Detect error:', exc, flush=True)
+                time.sleep(0.5)
+                continue
+            ms = (time.monotonic() - t) * 1000
+            with self.lock:
+                self.result, self.result_new = dets, True
+            n += 1
+            if time.monotonic() - t0 >= 5:                    # 5초마다 탐지 속도 출력
+                print(f'Detect: {n / (time.monotonic() - t0):.1f} FPS ({ms:.0f} ms/장)', flush=True)
+                n, t0 = 0, time.monotonic()
+
+    def stop(self):
+        """종료할 때 탐지 중이던 계산이 끝날 때까지 기다림 (안 기다리면 종료 순간 오류 메시지가 남)"""
+        self.running = False
+        self.thread.join(timeout=3)
 
 # ---------- 카메라 (라즈베리파이 카메라 우선, 없으면 USB 웹캠) ----------
 try:
@@ -380,6 +452,10 @@ class Kiosk(QWidget):
         self.torso_mask[:190,:] = 0
         self.cap = Camera()
         self.link = Link()
+        self.detector = DetectWorker()     # 탐지는 별도 스레드에서
+        self.led = 'R'                     # 마지막 판정의 LED 색
+        self.outline_color = (235,235,235) # 마지막 판정의 가이드 선 색 (흰/초록/빨강)
+        self.overlay = []                  # SHOW_BOXES 일 때 그릴 박스
         self.debug_tick = 0
         self.reset()
         self.timer = QTimer(self)
@@ -430,13 +506,15 @@ class Kiosk(QWidget):
         if passed:
             self.link.to_arduino('1')
     def update_frame(self):
+        """33ms마다: 카메라 → 영상 준비 → (새 탐지 결과가 있으면 판정) → 화면 표시
+        탐지 자체는 DetectWorker가 따로 돌려서, 여기서는 기다리지 않는다 (끊김 없음)"""
         self.link.poll()                 # 아두이노 메시지 처리
         if self.link.door_closed:        # 문이 닫혔으면 다음 사람을 위해 처음부터
             self.link.door_closed = False
             self.reset()
-        led = 'R'                        # 이번 화면의 LED 색 (기본 빨강)
         ok,frame = self.cap.read()
         if not ok:
+            self.led = 'R'
             self.link.set_led('R')
             self.reset()
             self.camera_status.setText('CAMERA OFF')
@@ -452,10 +530,39 @@ class Kiosk(QWidget):
         frame = cv2.resize(frame,(int(np.ceil(w*scale)),int(np.ceil(h*scale))))
         y,x = (frame.shape[0]-420)//2,(frame.shape[1]-440)//2
         frame = frame[y:y+420,x:x+440].copy()
-        detections = [(normalize(n), b, c) for n, b, c in detect(frame)]
+
+        self.detector.submit(frame)                # 최신 프레임을 탐지 스레드에 넘김 (기다리지 않음)
+        result = self.detector.take()              # 새 탐지 결과가 나왔으면 판정
+        if result is not None:
+            self.judge(result)
+
         dark = (frame.astype(np.float32)*0.35).astype(np.uint8)
         frame = np.where(self.mask[:,:,None]>0,frame,dark)
-        cv2.polylines(frame,[self.outline],True,(235,235,235),2,cv2.LINE_AA)
+        cv2.polylines(frame,[self.outline],True,self.outline_color,2,cv2.LINE_AA)
+        if SHOW_BOXES:                             # 마지막 판정 때의 박스를 그림
+            for (x1,y1,x2,y2),color,text in self.overlay:
+                cv2.rectangle(frame,(x1,y1),(x2,y2),color,2)
+                cv2.putText(frame,text,(x1,max(15,y1-5)),cv2.FONT_HERSHEY_SIMPLEX,0.45,color,2,cv2.LINE_AA)
+        self.link.set_led(self.led)
+        rgb = cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
+        image = QImage(rgb.data,440,420,rgb.strides[0],QImage.Format_RGB888).copy()
+        # 판정은 440x420 그대로, 보여줄 때만 크게: 영상 칸을 꽉 채우고 가이드(실루엣)는 다 보이게
+        lw, lh = max(1, self.video.width()), max(1, self.video.height())
+        s = max(lw / 440, lh / 420)                 # 칸을 꽉 채우는 배율
+        s = min(s, lw / 300, lh / 385)              # 가이드(폭 약 290, 높이 약 375)는 잘리지 않게
+        s = max(s, min(lw / 440, lh / 420))         # 적어도 영상 전체가 들어가는 크기
+        pw, ph = int(440 * s), int(420 * s)
+        pix = QPixmap.fromImage(image).scaled(pw, ph, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        cx, cy = max(0, (pw - lw) // 2), max(0, (ph - lh) // 2)
+        self.video.setPixmap(pix.copy(cx, cy, min(lw, pw), min(lh, ph)))
+
+    def judge(self, raw_detections):
+        """새 탐지 결과가 나올 때마다 한 번 실행되는 판정 (원본 update_frame의 판정 부분 그대로).
+        화면에 그리는 대신 self.outline_color / self.overlay / self.led 에 결과를 남긴다."""
+        detections = [(normalize(n), b, c) for n, b, c in raw_detections]
+        led = 'R'                        # 이번 판정의 LED 색 (기본 빨강)
+        self.outline_color = (235,235,235)
+        overlay = []
         people = [d for d in detections if d[0] in PERSON]
         def area(box):
             x1,y1,x2,y2 = box
@@ -485,11 +592,8 @@ class Kiosk(QWidget):
             aligned = guide_coverage >= GUIDE_MIN_COVERAGE and person_inside >= PERSON_MIN_INSIDE
             self.position_count = self.position_count+1 if aligned else 0
             ready = self.position_count >= POSITION_FRAMES
-            outline_color = (235,235,235)
-            cv2.polylines(frame,[self.outline],True,outline_color,2,cv2.LINE_AA)
             if SHOW_BOXES:
-                cv2.rectangle(frame,(px1,py1),(px2,py2),(255,180,0),2)
-                cv2.putText(frame,f'Person {target[2]:.2f}',(px1,max(15,py1-5)),cv2.FONT_HERSHEY_SIMPLEX,0.45,(255,180,0),2,cv2.LINE_AA)
+                overlay.append(((px1,py1,px2,py2),(255,180,0),f'Person {target[2]:.2f}'))
             if not ready:
                 self.previous = None
                 self.count = 0
@@ -549,8 +653,7 @@ class Kiosk(QWidget):
                     if self.debug_tick % 15 == 1:
                         print(f'{name}: conf={score:.2f} guide={inside:.2f} chest={core:.2f} valid={valid}',flush=True)
                     if SHOW_BOXES:
-                        cv2.rectangle(frame,(x1,y1),(x2,y2),color,2)
-                        cv2.putText(frame,f'{name} {score:.2f}' + ('' if valid else ' RECHECK'),(x1,max(15,y1-5)),cv2.FONT_HERSHEY_SIMPLEX,0.45,color,2,cv2.LINE_AA)
+                        overlay.append(((x1,y1,x2,y2),color,f'{name} {score:.2f}' + ('' if valid else ' RECHECK')))
                 if self.debug_tick % 15 == 1:
                     print('People:',len(people),'| Target area:',area(person_box),'| Target PPE:',sorted(found),flush=True)
                 def state(yes,no):
@@ -596,19 +699,9 @@ class Kiosk(QWidget):
                             self.paint_label(label,value,'#4ade80' if value=='WORN' else '#f87171')
                         self.paint_label(self.status,'SUCCESS' if passed else 'FAILED','#4ade80' if passed else '#f87171',32)
                         self.message.setText('안전장비 착용 완료' if passed else '안전장비 착용을 확인해주세요')
-                        cv2.polylines(frame,[self.outline],True,(0,255,0) if passed else (0,0,255),2,cv2.LINE_AA)
-        self.link.set_led(led)
-        rgb = cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
-        image = QImage(rgb.data,440,420,rgb.strides[0],QImage.Format_RGB888).copy()
-        # 판정은 440x420 그대로, 보여줄 때만 크게: 영상 칸을 꽉 채우고 가이드(실루엣)는 다 보이게
-        lw, lh = max(1, self.video.width()), max(1, self.video.height())
-        s = max(lw / 440, lh / 420)                 # 칸을 꽉 채우는 배율
-        s = min(s, lw / 300, lh / 385)              # 가이드(폭 약 290, 높이 약 375)는 잘리지 않게
-        s = max(s, min(lw / 440, lh / 420))         # 적어도 영상 전체가 들어가는 크기
-        pw, ph = int(440 * s), int(420 * s)
-        pix = QPixmap.fromImage(image).scaled(pw, ph, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-        cx, cy = max(0, (pw - lw) // 2), max(0, (ph - lh) // 2)
-        self.video.setPixmap(pix.copy(cx, cy, min(lw, pw), min(lh, ph)))
+                        self.outline_color = (0,255,0) if passed else (0,0,255)
+        self.led = led
+        self.overlay = overlay
     def keyPressEvent(self,event):
         if event.key()==Qt.Key_Escape:
             self.close()
@@ -616,6 +709,7 @@ class Kiosk(QWidget):
             super().keyPressEvent(event)
     def closeEvent(self,event):
         self.timer.stop()
+        self.detector.stop()
         self.cap.release()
         self.link.close()
         super().closeEvent(event)
