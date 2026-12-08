@@ -7,7 +7,7 @@
 
 ```
 Project_facility/
-├─ Fire safety facilities.py             Pi에서 실행하는 메인 프로그램 (판정 · 장치 제어 · MQTT · 브라우저 화면). Pi에는 new_match4.py로 올린다
+├─ Fire_safety_facilities.py             Pi에서 실행하는 메인 프로그램 (판정 · 장치 제어 · MQTT · 브라우저 화면). Pi에는 new_match4.py로 올린다
 ├─ 배선/
 │  └─ 아두이노+Pi최종배선.pdf            전체 배선도와 연결표
 ├─ arduino_motor_voice/
@@ -46,7 +46,7 @@ RGB 카메라 ─→ Pi        └USB→ Arduino ──→ L293D ─→ DC 모�
 
 ## 상태 2 고정(래치)와 설비 해제
 
-`Fire safety facilities.py`는 상태 2(화재 확정)에 한 번 들어가면 열화상이 식어도 **자동으로 내려가지 않는다**.
+`Fire_safety_facilities.py`는 상태 2(화재 확정)에 한 번 들어가면 열화상이 식어도 **자동으로 내려가지 않는다**.
 
 1. 상태 2 판정이 들어오면 고정한다. 고정 기록을 `~/.new_match4_latch` 파일로 남겨서 프로그램을 다시 실행해도 상태 2로 시작한다.
 2. 풀 수 있는 방법은 서버(브로커)가 `safety/equipment/cmd` 토픽으로 **`{"cmd": "RUN"}`** 을 보내는 것뿐이다 (설비 해제). 시간 제한은 없고, 오는 즉시 풀린다.

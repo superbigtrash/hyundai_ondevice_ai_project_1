@@ -1,5 +1,5 @@
 /*
- * 파이(Fire safety facilities.py, Pi 에서는 new_match4.py)의 신호를 받아 DC 모터(L293D)와 음성 스피커를 구동한다.  보드: Arduino UNO R4 Minima
+ * 파이(Fire_safety_facilities.py, Pi 에서는 new_match4.py)의 신호를 받아 DC 모터(L293D)와 음성 스피커를 구동한다.  보드: Arduino UNO R4 Minima
  *
  *   'M'  상태 0, 1   모터 동작 (약 1초 동안 서서히 속도를 올림)
  *   'S'  상태 2      모터 정지 (상태 2 는 설비 해제 RUN 이 올 때까지 유지)

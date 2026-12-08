@@ -1,7 +1,7 @@
 """설비 Pi 실행 (모터는 USB 아두이노): 열화상 판정 · RGB 사람 인식 · 음성 · 브라우저 화면 · LED · 부저
 
-저장소의 파일 이름은 'Fire safety facilities.py' 이고, Pi 에는 new_match4.py 라는 이름으로 올려서 실행한다.
-    (PC)  scp "Fire safety facilities.py" linux@<Pi 주소>:~/new_match4.py
+저장소의 파일 이름은 'Fire_safety_facilities.py' 이고, Pi 에는 new_match4.py 라는 이름으로 올려서 실행한다.
+    (PC)  scp Fire_safety_facilities.py linux@<Pi 주소>:~/new_match4.py
 
 상태 2 고정(래치)
   - 상태 2(화재 확정)에 한 번 들어가면 열화상이 식어도 자동으로 내려가지 않는다.
