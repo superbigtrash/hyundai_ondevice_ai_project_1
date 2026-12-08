@@ -7,7 +7,9 @@
 
 ```
 Project_facility/
-├─ new_match4.py                         Pi에서 실행하는 메인 프로그램 (판정 · 장치 제어 · MQTT · 브라우저 화면)
+├─ Fire safety facilities.py             Pi에서 실행하는 메인 프로그램 (판정 · 장치 제어 · MQTT · 브라우저 화면). Pi에는 new_match4.py로 올린다
+├─ 배선/
+│  └─ 아두이노+Pi최종배선.pdf            전체 배선도와 연결표
 ├─ arduino_motor_voice/
 │  ├─ arduino_motor_voice.ino            Arduino UNO R4 Minima 스케치 (모터 L293D + 음성 스피커)
 │  └─ voice_data.h                       경고 음성 데이터 (11025Hz, 8비트, 자동 생성)
@@ -44,15 +46,13 @@ RGB 카메라 ─→ Pi        └USB→ Arduino ──→ L293D ─→ DC 모�
 
 ## 상태 2 고정(래치)와 설비 해제
 
-`new_match4.py`는 상태 2(화재 확정)에 한 번 들어가면 열화상이 식어도 **자동으로 내려가지 않는다**.
+`Fire safety facilities.py`는 상태 2(화재 확정)에 한 번 들어가면 열화상이 식어도 **자동으로 내려가지 않는다**.
 
 1. 상태 2 판정이 들어오면 고정한다. 고정 기록을 `~/.new_match4_latch` 파일로 남겨서 프로그램을 다시 실행해도 상태 2로 시작한다.
 2. 풀 수 있는 방법은 서버(브로커)가 `safety/equipment/cmd` 토픽으로 **`{"cmd": "RUN"}`** 을 보내는 것뿐이다 (설비 해제). 시간 제한은 없고, 오는 즉시 풀린다.
 3. `RUN` 외의 명령(`STOP` 등)과, 브로커에 남아 있던(retained) 메시지는 무시한다.
 4. 해제 직후에는 열화상이 3초 동안 계속 상태 2 조건이 아닐 때까지 다시 상태 2로 올라가지 않는다 (`REARM_SEC`).
 5. 고정되어 있는 동안에는 콘솔, 브라우저 화면, `safety/site/thermal`의 `state`도 `FIRE`로 표시한다.
-
-시험할 때 처음부터 보려면 고정 기록을 지우고 시작한다: `rm -f ~/.new_match4_latch`
 
 ## 열화상 판정 기준
 
@@ -71,17 +71,6 @@ RGB 카메라 ─→ Pi        └USB→ Arduino ──→ L293D ─→ DC 모�
 
 의존 패키지(Pi의 venv): `opencv-python`, `numpy`, `paho-mqtt`(v2), `adafruit-circuitpython-mlx90640`. 사람 인식을 쓰려면 `ultralytics`와 모델 폴더가 더 필요하다.
 Pi에는 `pinctrl`(LED·부저 핀 제어)이 있어야 하고, 카메라는 `picamera2`를 쓴다.
-
-```bash
-# 코드 올리기 (PC)
-scp new_match4.py linux@<Pi 주소>:~/
-
-# 실행 (Pi)
-rm -f ~/.new_match4_latch; pkill -9 -f new_match
-~/venv/bin/python -u ~/new_match4.py <브로커 IP> --web-host 0.0.0.0 \
-    --baseline-x-mm 25 --depth-m 0.3 --offset-x 170 --roi 10,6,13,17 \
-    --min-pixels 1 --confirm-sec 0.5 2>&1 | tee ~/run.log
-```
 
 - 모델 없이 열화상 · 장치만 시험: `--thermal-only`
 - 열화상 · RGB 화면: 브라우저에서 `http://<Pi 주소>:8081/` (`--web-host 0.0.0.0`일 때. 기본값은 127.0.0.1이라 SSH 터널 `-L 8081:127.0.0.1:8081`이 필요)

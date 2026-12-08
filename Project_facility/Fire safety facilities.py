@@ -1,15 +1,18 @@
 """설비 Pi 실행 (모터는 USB 아두이노): 열화상 판정 · RGB 사람 인식 · 음성 · 브라우저 화면 · LED · 부저
 
-new_match3.py 에서 '상태 2 래치'를 더한 것.
+저장소의 파일 이름은 'Fire safety facilities.py' 이고, Pi 에는 new_match4.py 라는 이름으로 올려서 실행한다.
+    (PC)  scp "Fire safety facilities.py" linux@<Pi 주소>:~/new_match4.py
+
+상태 2 고정(래치)
   - 상태 2(화재 확정)에 한 번 들어가면 열화상이 식어도 자동으로 내려가지 않는다.
   - 풀려면 중앙 브로커가 토픽 safety/equipment/cmd 로 {"cmd": "RUN"} 을 보낸다 (설비 해제).
     시간 제한은 없다: 상태 2 가 된 직후든 한참 뒤든 RUN 이 오면 바로 풀린다.
   - 해제 직후에는 열화상이 3초 동안 계속 상태 2 조건이 아닐 때까지 다시 상태 2 로 올라가지 않는다.
-모터와 릴레이는 아두이노만 움직이고, Pi 는 USB 로 'M'(동작) / 'S'(정지) / 'V'(음성)를 보낸다.
+모터(L293D)와 스피커는 아두이노만 움직이고, Pi 는 USB 로 'M'(동작) / 'S'(정지) / 'V'(음성)를 보낸다.
 
 실행 (Pi)
-    ~/venv/bin/python ~/new_match3.py 192.168.20.104 --thermal-only     # 열화상만 (모델·음성 없이)
-    ~/venv/bin/python ~/new_match3.py 192.168.20.104                    # 사람 인식 + 음성
+    ~/venv/bin/python ~/new_match4.py <브로커 IP> --thermal-only       # 열화상만 (모델·음성 없이)
+    ~/venv/bin/python ~/new_match4.py <브로커 IP>                      # 사람 인식 + 음성
                       (사람 인식은 모델 폴더, 음성은 USB 아두이노의 스피커에서 나옴: arduino_motor_voice.ino)
 
 화면: ssh -L 8081:127.0.0.1:8081 로 접속하고 PC 브라우저에서
@@ -18,10 +21,11 @@ new_match3.py 에서 '상태 2 래치'를 더한 것.
 종료: Ctrl+C (모두 끔)
 
 배선
-    Pi        녹색 LED GPIO22(15번), 빨간 LED GPIO27(13번), 부저 GPIO23(16번)  — 릴레이 선은 연결하지 않음
+    Pi        녹색 LED GPIO22(15번), 빨간 LED GPIO27(13번), 부저 GPIO23(16번)
     USB       Pi USB-A - 아두이노
-    아두이노  D7 -> 릴레이 IN, 5V -> VCC, GND -> GND
-    모터 전원 외부 5V(+) -> 릴레이 COM, 릴레이 NO -> 모터 -> 외부 5V(-)  (보드 GND 에 연결하지 않음)
+    아두이노  D9 -> L293D 1번(EN1, 10k옴으로 GND), D7 -> 2번(IN1), A0 -> 스피커 SIG
+    모터 전원 외부 5V(+) -> L293D 8번(VCC2), 외부 5V(-) -> 공통 GND, 모터 -> 3·6번
+              (전체 배선은 배선/아두이노+Pi최종배선.pdf)
 
 장치 동작
   상태    색상    뜻         녹색 LED  빨간 LED  부저   DC 모터   열화상 판정
