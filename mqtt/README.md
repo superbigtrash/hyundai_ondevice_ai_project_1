@@ -1,177 +1,98 @@
-# 통신 (MQTT)
- 
-노트북 1대와 라즈베리파이 3대가 **MQTT**로 메시지를 주고받는 기본 통신 코드입니다.
-지금은 센서·AI 대신 **키보드 입력으로 상황을 흉내 내서** 통신만 확인하는 단계예요.
- 
-## 구성
- 
-| 기기 | 역할 | 호스트명 | IP (예시) | 언어 | 파일 |
-|---|---|---|---|---|---|
-| 노트북 | 브로커 + 중앙 서버 | - | 192.168.20.123 | Python | `server/server.py` (콘솔)<br>`server/server_gui.py` (대시보드) |
-| **1번 파이** | ③ 설비 제어부 | JGH1628 | 192.168.20.26 | C | `equipment/pi_equipment.c` |
-| **2번 파이** | ② 현장 감시부 | rpi-jsm6049 | 192.168.20.45 | Python | `site/pi_site.py` |
-| **3번 파이** | ① 입구 제어부 | rpi-kks2021 | 192.168.20.168 | Python | `entrance/pi_entrance.py` (키보드 테스트)<br>`entrance/pi_entrance_yolo.py` (YOLO 판정) |
- 
-> IP는 공유기가 자동으로 나눠주기 때문에 바뀔 수 있습니다. 접속이 안 되면 `ipconfig`(노트북)와 `hostname -I`(파이)로 먼저 확인하세요.
- 
-AI·카메라가 들어가는 파이는 Python, 단순 제어만 하는 설비 파이는 C로 작성했습니다.
- 
-## 토픽
- 
-모든 토픽은 `safety/파트/내용` 규칙을 따릅니다.
- 
-| 토픽 | 보내는 쪽 → 받는 쪽 | 내용 예시 | 의미 |
-|---|---|---|---|
-| `safety/entrance/result` | 입구 → 서버 | `{"helmet": true, "vest": true, "persons": 1, "detections": [...]}` | 보호구 판정 결과 (YOLO 버전은 사람 수와 박스 목록 포함) |
-| `safety/entrance/door` | 입구 → 서버 | `{"door": "open"}` | 문 상태 (`open` / `closed`) |
-| `safety/site/ppe` | 현장 → 서버 | `{"helmet": false, "vest": true}` | 작업자 착용 감시 결과 |
-| `safety/site/thermal` | 현장 → 서버 | `{"max_temp": 65.0}` | 열화상 최고 온도 (°C) |
-| `safety/site/alarm` | 서버 → 현장 | `{"alarm": "on"}` | 현장 경보 켜기/끄기 |
-| `safety/equipment/cmd` | 서버 → 설비 | `{"cmd": "STOP"}` | 설비 차단(`STOP`) / 해제(`RUN`) |
-| `safety/equipment/status` | 설비 → 서버 | `{"motor": "stopped"}` | 설비 상태 (`stopped` / `running`) |
- 
-```mermaid
-flowchart LR
-    E["① 입구<br>3번 파이"] -- "entrance/result<br>entrance/door" --> B(("브로커"))
-    S["② 현장<br>2번 파이"] -- "site/ppe<br>site/thermal" --> B
-    Q["③ 설비<br>1번 파이"] -- "equipment/status" --> B
-    B -- "safety/#" --> SV["중앙 서버"]
-    SV -- "site/alarm" --> B
-    SV -- "equipment/cmd" --> B
-    B -- "site/alarm" --> S
-    B -- "equipment/cmd" --> Q
-```
- 
-| 기기 | 구독하는 토픽 |
-|---|---|
-| 중앙 서버 | `safety/#` (전체) |
-| 현장 파이 | `safety/site/alarm` |
-| 설비 파이 | `safety/equipment/cmd` |
-| 입구 파이 | 없음 (보내기만 함) |
- 
-현재 설정: 모든 메시지 **QoS 0**, **retain 없음**, keepalive **60초**, clean session.
- 
-## 설치
- 
-### 노트북 (Windows)
- 
-1. [mosquitto.org/download](https://mosquitto.org/download/)에서 Windows 64비트 설치 파일을 받아 설치합니다. 설치 중 **Service 체크는 해제**하세요.
-2. 관리자 권한 메모장으로 `C:\Program Files\mosquitto\mosquitto.conf`를 열고, 이 폴더의 [`mosquitto.conf`](mosquitto.conf) 내용(두 줄)을 맨 아래에 추가합니다.
-3. 관리자 PowerShell에서 방화벽 1883 포트를 엽니다.
-```
-New-NetFirewallRule -DisplayName "MQTT 1883" -Direction Inbound -Protocol TCP -LocalPort 1883 -Action Allow
-```
-4. 파이썬 라이브러리를 설치합니다.
-```
-pip install -r requirements.txt
-```
- 
-### 2번 파이(현장) / 3번 파이(입구) — Python
- 
-라즈베리파이 OS는 시스템 보호를 위해 `pip install`을 막아두므로 가상환경을 사용합니다.
-`--system-site-packages`는 나중에 카메라 라이브러리(picamera2)를 같이 쓰기 위한 옵션입니다.
- 
-```
-sudo apt update
-sudo apt install mosquitto-clients
-python3 -m venv --system-site-packages ~/venv
-source ~/venv/bin/activate
-pip install paho-mqtt
-```
- 
-### 1번 파이(설비) — C
- 
-```
-sudo apt update
-sudo apt install build-essential libmosquitto-dev mosquitto-clients
-gcc pi_equipment.c -o pi_equipment -lmosquitto
-```
- 
-C 코드의 `#define BROKER` 주소를 바꾸면 **반드시 다시 컴파일**해야 합니다.
- 
-## 실행 순서
- 
-받는 쪽부터 켜야 메시지를 놓치지 않습니다.
- 
-| 순서 | 위치 | 명령 |
+# 중앙 서버 대시보드 · Windows 노트북
+
+현장 영상과 열화상은 HTTP MJPEG로, 경보·최고 온도·캡처는 MQTT로 받습니다. 위쪽은 현장 CAM과 작은 열화상 CAM, 아래쪽은 최근 미착용 캡처·경보 이력·통신 로그입니다. 출입구 영상과 인원 통계는 표시하지 않습니다.
+
+## 1. 장치별 주소
+
+기존 프로젝트 README의 예시 주소를 이번 구성의 기본값으로 사용합니다. 같은 LAN에서 해당 IP를 사용할 수 있는지 확인하고 공유기 DHCP 예약 또는 장치 네트워크 설정으로 주소를 맞추세요. Python 변수에 주소만 적어도 장치 IP가 바뀌지는 않습니다.
+
+| 장치 | 장치 IP | 실행할 서비스 |
 |---|---|---|
-| 1 | 노트북 (브로커) | `cd "C:\Program Files\mosquitto"` → `.\mosquitto -c mosquitto.conf -v` |
-| 2 | 노트북 (서버) | `python server.py` 또는 `python server_gui.py` (둘 중 **하나만**) |
-| 3 | 1번 파이 (설비) | `./pi_equipment` |
-| 4 | 2번 파이 (현장) | `source ~/venv/bin/activate` → `python pi_site.py` |
-| 5 | 3번 파이 (입구) | `source ~/venv/bin/activate` → `python pi_entrance.py` |
- 
-PowerShell에서는 현재 폴더의 프로그램 앞에 `.\`를 붙여야 실행됩니다.
- 
-## 입구 YOLO 판정 (pi_entrance_yolo.py)
- 
-카메라 사진을 `best_int8.onnx`(YOLO26n, INT8 양자화, 입력 416×416)로 판정해서 결과를 MQTT로 보냅니다.
- 
-| 항목 | 내용 |
+| 중앙 노트북 | 192.168.20.123 | Mosquitto 1883, 대시보드 8090 |
+| Pi 3 현장 | 192.168.20.168 | HTTP 8080, 경로 `/picam.mjpg` |
+| Pi 1 열화상 | 192.168.20.26 | HTTP 8080, 경로 `/thermal.mjpg` |
+| Pi 2 출입구 | 192.168.20.45 | 기존 MQTT 화재 알림 수신. 영상 서비스 필요 없음 |
+
+대시보드 주소는 노트북에서 `http://127.0.0.1:8090/`입니다. 브로커 주소는 **각 Pi에서** `192.168.20.123:1883`, **노트북에서** `127.0.0.1:1883`입니다. 주소가 달라지면 대시보드 폴더의 `settings.json`과 해당 Pi 설정을 맞춥니다.
+
+## 2. 각 Pi의 스트리밍 코드에 넣을 설정
+
+아래 값은 기존 영상 서버를 설정하는 예시입니다. 기존 코드에서 실제 HTTP 서버가 이 호스트와 포트로 바인딩되고 GET 경로가 연결되어야 합니다.
+
+```python
+# Pi 3 현장 프로그램
+HTTP_HOST = "0.0.0.0"
+HTTP_PORT = 8080
+STREAM_PATH = "/picam.mjpg"
+MQTT_HOST = "192.168.20.123"
+MQTT_PORT = 1883
+```
+
+```python
+# Pi 1 열화상 프로그램
+HTTP_HOST = "0.0.0.0"
+HTTP_PORT = 8080
+STREAM_PATH = "/thermal.mjpg"
+MQTT_HOST = "192.168.20.123"
+MQTT_PORT = 1883
+```
+
+각 보드는 자기 영상 한 종류를 제공합니다. Pi 3은 YOLO 박스를 그린 현장 프레임, Pi 1은 온도 색상표를 적용한 열화상 프레임을 사용합니다. 노트북은 두 Pi의 URL에 직접 접속하므로 SSH 포트 포워딩은 필요하지 않습니다. `0.0.0.0`은 Pi의 수신 인터페이스 설정이며, 접속할 때는 표의 실제 Pi 주소를 사용합니다.
+
+기존 `camera_monitor.py`의 경로 및 프레임 형식에 맞췄습니다. OpenCV의 `cv2.imencode(".jpg", frame)` 결과를 MJPEG HTTP 응답으로 제공하세요. 응답 헤더는 `Content-Type: multipart/x-mixed-replace; boundary=frame`, 각 부분에는 아래처럼 **프레임별 Content-Length**가 필요합니다. 이 방식에서는 노트북에 OpenCV를 설치할 필요가 없습니다.
+
+```python
+ok, encoded = cv2.imencode(".jpg", frame)
+if ok:
+    jpeg = encoded.tobytes()
+    part = (b"--frame\r\nContent-Type: image/jpeg\r\n"
+            + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+            + jpeg + b"\r\n")
+    # 기존 스트리밍 핸들러에서 part를 write 또는 yield
+```
+
+## 3. 노트북에서 시작하기
+
+Python 3.10 이상에서 ZIP 압축을 풀고 `dashboard.py`가 보이는 폴더에서 CMD를 엽니다. 프로젝트에서 사용하던 Mosquitto 브로커와 제어용 중앙 서버는 기존 방식으로 실행합니다. 대시보드는 별도의 MQTT 클라이언트로 동작하며 센서에 명령을 보내지 않습니다.
+
+최초 1회 설치:
+
+```cmd
+py -m venv venv
+venv\Scripts\python -m pip install -r requirements.txt
+```
+
+대시보드 실행:
+
+```cmd
+venv\Scripts\python dashboard.py
+```
+
+실행 창은 그대로 두고 새 CMD 또는 브라우저에서 엽니다.
+
+```cmd
+start "" http://127.0.0.1:8090/
+```
+
+메시지가 없을 때는 수신 대기가 표시됩니다. 브로커나 Pi 스트림이 나중에 켜져도 재접속합니다. MQTT 인증을 사용하는 경우 실행할 CMD에서 `MQTT_USER`, `MQTT_PASSWORD` 환경 변수를 설정합니다. 종료는 실행 창에서 Ctrl+C입니다.
+
+## 4. 수신 데이터
+
+| 토픽 | 화면 |
 |---|---|
-| 클래스 | `helmet`, `no_helmet`, `vest`, `no_vest`, `person` |
-| 판정 | 화면에 `helmet`이 있고 `no_helmet`이 없으면 안전모 착용 (안전복도 같은 방식) |
-| 확정 | 같은 결과가 **5장 연속**이면 확정해서 **한 번만** 전송 |
-| 사람 없음 | 보내지 않고 초기화 → 다음 사람이 오면 다시 판정 |
-| 속도 | 5초마다 FPS를 화면에 출력 |
- 
-설치 (3번 파이, 가상환경 켠 상태):
- 
-```
-sudo apt install python3-picamera2 python3-opencv
-pip install onnxruntime
-```
- 
-`best_int8.onnx`를 코드와 같은 폴더에 두고 `python pi_entrance_yolo.py`로 실행합니다.
-키보드 테스트 버전(`pi_entrance.py`)과 이름(`client_id`)이 같으니 **둘 중 하나만** 실행하세요.
- 
-## 대시보드 (server_gui.py)
- 
-`server.py`와 같은 일을 **CustomTkinter**(다크 모드, 둥근 카드 디자인) 창으로 보여주는 버전입니다.
-`pip install -r requirements.txt`로 `customtkinter`도 같이 설치됩니다.
- 
-| 영역 | 내용 |
-|---|---|
-| 맨 위 | 브로커 연결 상태 (초록: 연결 / 빨강: 끊김) |
-| ① 입구 | 보호구 판정 결과, 출입문 상태 |
-| ② 현장 | 착용 감시, 최고 온도(50°C 이상 빨강), 경보 상태, 경보 켜기·끄기 버튼 |
-| ③ 설비 | 모터 상태, 설비 차단·해제 버튼 |
-| 출입 통계 | 통과, 거부, 통과율, 안전모·안전복 미착용 횟수, 초기화 (날짜가 바뀌면 자동 초기화) |
-| 메시지 기록 | 시간과 함께 송신·수신 메시지 표시 |
- 
-- 두 파일 모두 `client_id="server"`를 쓰기 때문에 **동시에 실행하면 서로 접속을 끊습니다.** 하나만 실행하세요.
-- 출입 통계는 프로그램을 끄면 0으로 돌아갑니다.
-- MQTT 콜백은 별도 스레드에서 실행되므로, 받은 메시지를 `queue`에 넣고 화면 쪽에서 `root.after()`로 0.1초마다 꺼내 처리합니다.
-## 통신 테스트
- 
-| 테스트 | 어디서 | 입력 | 확인할 곳 |
-|---|---|---|---|
-| 입구 → 서버 | 입구 파이 | `1`~`4` | 서버: `[수신] safety/entrance/...` |
-| 현장 → 서버 | 현장 파이 | `1`~`4` | 서버: `[수신] safety/site/...` |
-| 서버 → 현장 | 서버 | `3`, `4` | 현장 파이: `[수신] safety/site/alarm` |
-| 서버 → 설비 → 서버 | 서버 | `1`, `2` | 설비 파이 `[수신]`·`[송신]` → 서버 `[수신] safety/equipment/status` |
- 
-브로커 창(`-v`)에 `as server`, `as pi_entrance`, `as pi_site`, `as pi_equipment` 4개의 접속 기록이 있어야 합니다.
- 
-브로커 없이 접속만 확인하고 싶을 때는 테스트 도구를 씁니다.
- 
-```
-mosquitto_sub -h 192.168.20.123 -t "safety/#" -v -d
-```
- 
-`received CONNACK (0)`이 나오면 접속 성공입니다.
- 
-## 문제 해결
- 
-| 증상 | 원인 | 해결 |
-|---|---|---|
-| PowerShell에서 `mosquitto`를 찾을 수 없음 | 현재 폴더 프로그램 실행 제한 | 앞에 `.\` 붙이기 |
-| `연결을 거부했으므로 연결하지 못했습니다` | 브로커가 꺼져 있음 | 브로커 창 확인 후 다시 실행 |
-| 파이 ping 결과 `Destination Host Unreachable` | 노트북 IP가 바뀜 | `ipconfig`로 확인 후 코드 주소 수정 |
-| 파이 ping에 아무 응답 없음 | Windows는 ping에 응답하지 않음 (정상) | ping 대신 `mosquitto_sub`으로 확인 |
-| 파이 `mosquitto_sub`이 멈춰 있고 브로커에 접속 기록 없음 | 방화벽이 1883 차단 | Windows 방화벽 규칙 추가, **백신(Avast 등) 방화벽** 확인 |
-| `externally-managed-environment` | 파이 OS가 pip 설치를 막음 | 가상환경(venv) 사용 |
-| `IndentationError` | nano 붙여넣기 중 들여쓰기 깨짐 | 함수 안 4칸, if 안 8칸으로 맞추기 |
- 
-> **참고:** Windows 보안 → 방화벽 화면에 "다른 공급자를 사용하고 있기 때문에 Microsoft Defender 방화벽이 활성화되어 있지 않습니다"가 보이면, 백신 프로그램이 방화벽을 관리하는 상태입니다. 이 경우 Windows 방화벽 규칙은 적용되지 않으니 백신 설정에서 1883 포트를 허용해야 합니다.
- 
+| `safety/site/ppe` | 현장 신호등과 마지막 판정 시각. green / red |
+| `safety/thermal/state` | 최고 온도와 열화상 신호등. green / yellow / red. 5초 동안 새 측정값이 없으면 지연 표시 |
+| `safety/site/event`, `safety/thermal/event` | 경보 이력. 발생 시각과 사건 ID로 표시하고 중복 사건은 한 번만 기록 |
+| `safety/site/capture/<event_id>` | 바운딩 박스가 포함된 JPEG 원본 바이트. 같은 ID의 현장 적색 경보와 짝지은 뒤 최신 감지 시각의 캡처를 표시 |
+| `safety/#` | 실제 브로커 수신 메시지의 토픽·내용·수신 시각·실행 후 경과 초 기록. ‘서버 → Pi’ 등 방향은 프로젝트 토픽 규칙에 따른 논리 방향 |
+
+Pi 2로 가는 화재 알림도 통신 로그에 나타납니다. 제어 명령이 브로커에 보인 사실과 장치에서 실제 적용된 결과는 구분합니다. 출력 결과는 `safety/equipment/status`에서 확인합니다. 이력과 캡처는 실행 중 메모리에 보관합니다.
+
+## 5. 연결 확인
+
+먼저 노트북 브라우저에서 아래 두 URL을 각각 열어 영상이 계속 갱신되는지 봅니다.
+
+- 현장: http://192.168.20.168:8080/picam.mjpg
+- 열화상: http://192.168.20.26:8080/thermal.mjpg
+
+직접 URL에서도 안 보이면 해당 Pi의 장치 IP, 실행 중인 영상 프로그램, 바인딩과 경로부터 확인합니다. 영상만 보이고 온도가 비어 있으면 Pi 1의 MQTT 브로커 주소와 `safety/thermal/state` 발행을 확인합니다. 캡처만 비어 있으면 `safety/site/event`의 `event_id`와 JPEG 토픽 끝의 ID가 일치하는지 확인합니다.
