@@ -12,9 +12,15 @@
 #  - 끊김 해결: 탐지를 별도 스레드(DetectWorker)로 분리
 #      화면은 33ms마다 계속 갱신 / 탐지는 끝나는 대로 최신 프레임으로 반복
 #      판정 로직(judge)은 '새 탐지 결과가 나왔을 때만' 실행 → 판정 기준은 원본과 같음
+# [2026-12-08 수정]
+#  - ncnn 지원: WEIGHTS가 폴더면 ncnn, .onnx 파일이면 onnxruntime
+#      파이 4 실측(EXP-12): 팀원 416 ONNX INT8 152ms → ncnn INT8(ACIQ+헤드 FP32) 116ms, 정확도 같음
+#  - 화면과 탐지가 CPU 코어 4개를 나눠 쓰도록 조정 (EXP-13)
+#      추론 스레드 4 → 2, 화면 확대 Smooth → Fast, 화면 갱신 33ms → 50ms (초당 20번)
+#      키오스크 탐지 약 3 FPS → 5.3 FPS
 #  - 화면 디자인, 판정 기준, 아두이노/MQTT 통신은 그대로
 # 설치: sudo apt install python3-pyqt5 python3-opencv python3-serial
-#       pip install onnxruntime paho-mqtt   (가상환경 안에서)
+#       pip install onnxruntime ncnn pyyaml paho-mqtt   (가상환경 안에서)
 # ============================================
 import os
 import sys
@@ -30,7 +36,6 @@ if sys.platform.startswith('linux'):
     else:
         print('Display: 바탕화면을 찾지 못함 - 파이 화면이 켜져 있고 로그인돼 있는지 확인', flush=True)
 
-import onnxruntime as ort
 import time
 import json
 import threading
@@ -46,10 +51,12 @@ CAMERA_ROTATE = 90                  # 카메라를 돌려 달았을 때 영상 �
                                     # 사람이 옆으로 누워 보이면 90 <-> 270 으로 바꾸기
 FULLSCREEN = True                   # 터치 디스플레이에 꽉 차게 (False면 720x1280 창)
 WINDOW_SIZE = (720, 1280)           # FULLSCREEN=False 일 때 창 크기 (노트북 테스트용)
-WEIGHTS = 'best_int8.onnx'          # 키오스크는 416 모델이 빠르고 정확 (640 'C_640_int8.onnx'는 가까운 사람에겐 장점 없고 2배 느림)
+WEIGHTS = 'team_416_int8_ncnn_model'   # 폴더 → ncnn, .onnx 파일 → onnxruntime (이 파일과 같은 폴더에 둔다)
+                                    # 예전 모델로 돌아가려면 'best_int8.onnx'
 DEVICE = 'cpu'
 IMG_SIZE = None                     # None이면 모델 파일에서 자동으로 읽음 (C_640 → 640, best_int8 → 416)
-ONNX_THREADS = 4                    # 라즈베리파이 4는 코어 4개
+ONNX_THREADS = 2                    # 추론 스레드 수 (ncnn도 같이 사용). 파이 4 코어 4개 중 나머지는 화면·카메라용
+                                    # 실측 Detect FPS: 4스레드 3.9 / 3스레드 4.2 / 2스레드 4.9 (EXP-13)
 CONF = 0.20
 INSPECTION_SECONDS = 3.0
 FAIL_DISPLAY_SECONDS = 2.0
@@ -106,22 +113,55 @@ def save_result(pair):
     write_json(RESULTS_JSON, records)
     print('Result saved:', RESULTS_JSON, flush=True)
 
-# ---------- ONNX 모델 (model.predict 대신) ----------
+# ---------- 모델 (model.predict 대신): ncnn 폴더 또는 ONNX 파일 ----------
 NAMES = {0: 'helmet', 1: 'no_helmet', 2: 'vest', 3: 'no_vest', 4: 'person'}  # 모델에 저장된 클래스
 IOU = 0.45                                   # 겹친 박스 정리 기준 (ultralytics 기본값과 같음)
-_opts = ort.SessionOptions()
-_opts.intra_op_num_threads = ONNX_THREADS
-session = ort.InferenceSession(str(Path(__file__).resolve().parent / WEIGHTS), _opts,
-                               providers=['CPUExecutionProvider'])
-INPUT_NAME = session.get_inputs()[0].name
-_meta = session.get_modelmeta().custom_metadata_map          # Ultralytics가 모델 안에 넣어둔 정보
-if 'names' in _meta:
-    import ast
-    NAMES = {int(k): v for k, v in ast.literal_eval(_meta['names']).items()}
-if IMG_SIZE is None:
-    _h = session.get_inputs()[0].shape[2]                     # [1, 3, H, W]
-    IMG_SIZE = int(_h) if isinstance(_h, int) else 640
-print('Model:', WEIGHTS, '| input', IMG_SIZE, '| Classes:', NAMES, flush=True)
+_wpath = Path(__file__).resolve().parent / WEIGHTS
+if _wpath.is_dir():                          # ---- ncnn ----
+    import ncnn
+    import yaml
+    ENGINE = 'ncnn'
+    for _f in ('model.ncnn.param', 'model.ncnn.bin', 'metadata.yaml'):
+        if not (_wpath / _f).exists():
+            sys.exit(f'모델 폴더에 {_f}가 없어요: {_wpath}  (폴더를 통째로 다시 복사하세요)')
+    _net = ncnn.Net()
+    _net.opt.num_threads = ONNX_THREADS
+    _net.opt.use_vulkan_compute = False
+    _net.load_param(str(_wpath / 'model.ncnn.param'))
+    _net.load_model(str(_wpath / 'model.ncnn.bin'))
+    _meta = yaml.safe_load((_wpath / 'metadata.yaml').read_text(encoding='utf-8'))
+    NAMES = {int(k): v for k, v in _meta['names'].items()}
+    if IMG_SIZE is None:
+        _sz = _meta['imgsz']
+        IMG_SIZE = int(_sz[0] if isinstance(_sz, (list, tuple)) else _sz)
+
+    def _forward(x):
+        """x: [3, H, W] float32 → [9, 후보 수]"""
+        with _net.create_extractor() as ex:  # with: 객체를 올바른 순서로 정리 (안 그러면 프로그램이 죽을 수 있음)
+            ex.input('in0', ncnn.Mat(x).clone())
+            _, out = ex.extract('out0')
+            return np.array(out)
+elif _wpath.suffix == '.onnx' and _wpath.exists():   # ---- onnxruntime ----
+    import onnxruntime as ort
+    ENGINE = 'onnxruntime'
+    _opts = ort.SessionOptions()
+    _opts.intra_op_num_threads = ONNX_THREADS
+    session = ort.InferenceSession(str(_wpath), _opts, providers=['CPUExecutionProvider'])
+    INPUT_NAME = session.get_inputs()[0].name
+    _meta = session.get_modelmeta().custom_metadata_map          # Ultralytics가 모델 안에 넣어둔 정보
+    if 'names' in _meta:
+        import ast
+        NAMES = {int(k): v for k, v in ast.literal_eval(_meta['names']).items()}
+    if IMG_SIZE is None:
+        _h = session.get_inputs()[0].shape[2]                     # [1, 3, H, W]
+        IMG_SIZE = int(_h) if isinstance(_h, int) else 640
+
+    def _forward(x):
+        """x: [3, H, W] float32 → [9, 후보 수]"""
+        return session.run(None, {INPUT_NAME: x[None]})[0][0]
+else:
+    sys.exit(f'모델을 찾지 못했어요: {_wpath}  (ncnn 폴더 또는 .onnx 파일)')
+print('Model:', WEIGHTS, '|', ENGINE, '| input', IMG_SIZE, '| Classes:', NAMES, flush=True)
 
 if SAVE_CONFIG_JSON:                         # (모델 정보를 읽은 뒤에 저장하도록 위치만 옮김)
     try:
@@ -137,9 +177,9 @@ def detect(frame):
     px, py = (IMG_SIZE - nw) // 2, (IMG_SIZE - nh) // 2
     canvas = np.full((IMG_SIZE, IMG_SIZE, 3), 114, np.uint8)   # 남는 곳은 회색
     canvas[py:py + nh, px:px + nw] = cv2.resize(frame, (nw, nh))
-    x = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)[None].astype(np.float32) / 255.0
+    x = np.ascontiguousarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)).astype(np.float32) / 255.0
 
-    pred = session.run(None, {INPUT_NAME: x})[0][0].T    # [후보 수, 9] = 박스 4 + 클래스 점수 5 (416: 3549개, 640: 8400개)
+    pred = _forward(x).T                                 # [후보 수, 9] = 박스 4 + 클래스 점수 5 (416: 3549개, 640: 8400개)
     scores = pred[:, 4:]
     cls, conf = scores.argmax(1), scores.max(1)
     keep = conf >= CONF
@@ -161,7 +201,7 @@ class DetectWorker:
     """탐지를 화면과 따로 돌린다.
     화면(QTimer)은 33ms마다 최신 프레임을 submit() 하고, take()로 새 결과가 있는지만 확인한다.
     이 스레드는 탐지가 끝나는 대로 가장 최근 프레임 하나를 가져와 다시 탐지한다 (밀린 프레임은 버림).
-    onnxruntime은 계산하는 동안 파이썬을 붙잡지 않아서 화면이 멈추지 않는다."""
+    onnxruntime/ncnn은 계산하는 동안 파이썬을 붙잡지 않아서 화면이 멈추지 않는다."""
     def __init__(self):
         self.lock = threading.Lock()
         self.frame, self.frame_id = None, 0
@@ -460,7 +500,7 @@ class Kiosk(QWidget):
         self.reset()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_frame)
-        self.timer.start(33)
+        self.timer.start(50)                 # 초당 20번 (33이면 30번). 탐지에 CPU를 더 주기 위해 (EXP-13)
     def panel(self,parent,title):
         frame = QFrame()
         layout = QVBoxLayout(frame)
@@ -552,7 +592,7 @@ class Kiosk(QWidget):
         s = min(s, lw / 300, lh / 385)              # 가이드(폭 약 290, 높이 약 375)는 잘리지 않게
         s = max(s, min(lw / 440, lh / 420))         # 적어도 영상 전체가 들어가는 크기
         pw, ph = int(440 * s), int(420 * s)
-        pix = QPixmap.fromImage(image).scaled(pw, ph, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        pix = QPixmap.fromImage(image).scaled(pw, ph, Qt.IgnoreAspectRatio, Qt.FastTransformation)   # Smooth는 매번 CPU를 많이 씀 (EXP-13)
         cx, cy = max(0, (pw - lw) // 2), max(0, (ph - lh) // 2)
         self.video.setPixmap(pix.copy(cx, cy, min(lw, pw), min(lh, ph)))
 
