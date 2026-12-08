@@ -37,7 +37,7 @@ BROKER = "localhost"        # 노트북에서 실행하니까 localhost
 #   (나) 파이에서 --web-host 0.0.0.0 으로 실행하고 EQUIP_VIDEO_IP = 파이 IP
 EQUIP_VIDEO_IP = "192.168.20.50"     # 설비 파이 IP (파이에서 hostname -I 로 확인). ""이면 영상 안 받음
 EQUIP_VIDEO_PORT = 8081
-SITE_VIDEO_IP = "192.168.20.206"     # 현장 CCTV 파이 IP. ""이면 영상 안 받음
+SITE_VIDEO_IP = "192.168.20.45"     # 현장 CCTV 파이 IP. ""이면 영상 안 받음
 SITE_VIDEO_PORT = 8080
 STALE_SEC = 5               # 이 시간(초) 넘게 안 오면 "수신 지연/중단"
 
