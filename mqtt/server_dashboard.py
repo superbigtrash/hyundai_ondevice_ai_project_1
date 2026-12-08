@@ -352,7 +352,7 @@ def show_wait(label, wait, text):
 # ---------------- 카메라 칸 (클릭하면 크게) ----------------
 
 class Tile:
-    """제목 + 영상(또는 글자) + 맨 아래 상태등. 클릭하면 크게 보기 / 원래대로"""
+    """제목 + 영상 + 맨 아래 상태등. 클릭하면 화면 전체로 크게 / 다시 클릭하면 원래대로"""
 
     def __init__(self, parent, key, title, small, colors, video=None, side=None, wait_text="영상 수신 대기"):
         self.key, self.video, self.side, self.seq = key, video, side, -1
@@ -383,25 +383,36 @@ class Tile:
 
 
 zoomed = {"key": None}
-GRID = {"site": (0, 0), "equip": (0, 1), "thermal": (0, 2)}
+ORDER = ["site", "equip", "thermal"]
+
+
+def layout_tiles():
+    """보이는 칸만 가로로 나란히. 크게 보기 중이면 그 칸 하나가 아래 로그 줄까지 덮는다"""
+    shown = [k for k in ORDER if show_vars[k].get() == 1]
+    if zoomed["key"] not in shown:
+        zoomed["key"] = None
+    for t in tiles.values():
+        t.card.grid_remove()
+    if zoomed["key"]:
+        shown = [zoomed["key"]]
+        bottom.grid_remove()                               # 아래 줄을 숨겨서 세로로도 크게
+        body.grid_rowconfigure(1, weight=0, minsize=0)
+    else:
+        bottom.grid()
+        body.grid_rowconfigure(1, weight=2, minsize=180)
+    for i in range(3):
+        cams.grid_columnconfigure(i, weight=1 if i < max(1, len(shown)) else 0, uniform="cams")
+    for i, k in enumerate(shown):
+        tiles[k].card.grid(row=0, column=i, sticky="nsew", padx=5, pady=5)
+    for t in tiles.values():          # 칸 크기가 바뀌었으니 새 크기로 다시 그림
+        t.seq = -1
+    root.after(150, lambda: [setattr(t, "seq", -1) for t in tiles.values()])
 
 
 def toggle_zoom(key):
-    """누른 칸을 위쪽 전체로 키우거나, 다시 누르면 3칸으로 되돌린다"""
-    if zoomed["key"] == key:
-        zoomed["key"] = None
-        for k, t in tiles.items():
-            r, c = GRID[k]
-            t.card.grid(row=r, column=c, rowspan=1, columnspan=1, sticky="nsew", padx=5, pady=5)
-    else:
-        zoomed["key"] = key
-        for k, t in tiles.items():
-            if k != key:
-                t.card.grid_remove()
-        tiles[key].card.grid(row=0, column=0, rowspan=1, columnspan=3, sticky="nsew", padx=5, pady=5)
-    for t in tiles.values():          # 칸 크기가 바뀌었으니 다음 프레임에서 새 크기로 다시 그림
-        t.seq = -1
-    root.after(100, lambda: [setattr(t, "seq", -1) for t in tiles.values()])
+    """칸을 클릭: 화면 전체(아래 로그 줄 포함)로 크게 / 다시 클릭: 원래대로"""
+    zoomed["key"] = None if zoomed["key"] == key else key
+    layout_tiles()
 
 
 # ---------------- 칸별 상태 ----------------
@@ -665,6 +676,7 @@ def panel(parent, title, small):
     bar.pack(fill="x", padx=16, pady=(10, 6))
     ctk.CTkLabel(bar, text=title, font=font_h2, text_color=TEXT).pack(side="left")
     ctk.CTkLabel(bar, text=small, font=font_small, text_color=MUTED).pack(side="right")
+    card.bar = bar
     return card
 
 
@@ -688,6 +700,7 @@ def textbox(card, font):
     box.pack(fill="both", expand=True, padx=8, pady=(0, 10))
     box.tag_config("time", foreground=MUTED)
     box.tag_config("topic", foreground=ACCENT)
+    box.tag_config("msg", foreground=TEXT)
     box.tag_config("red", foreground=LAMP["red"])
     box.tag_config("yellow", foreground=LAMP["yellow"])
     box.tag_config("green", foreground=TEXT)
@@ -706,6 +719,12 @@ clock.pack(side="right")
 broker_pill = ctk.CTkLabel(header, text="MQTT 연결 대기", font=font_small, text_color=MUTED,
                            fg_color=PANEL, corner_radius=12, height=26, width=120)
 broker_pill.pack(side="right", padx=16)
+# 카메라 칸 보이기/접기
+show_vars = {k: ctk.IntVar(value=1) for k in ("site", "equip", "thermal")}
+ctk.CTkLabel(header, text="보기", font=font_body, text_color=MUTED).pack(side="left", padx=(40, 8))
+for k, name in (("site", "현장"), ("equip", "설비"), ("thermal", "열화상")):
+    ctk.CTkCheckBox(header, text=name, variable=show_vars[k], font=font_body, text_color=TEXT,
+                    width=70, command=lambda: layout_tiles()).pack(side="left", padx=4)
 ctk.CTkFrame(root, fg_color=LINE, height=1).pack(fill="x", padx=36, pady=12)
 
 # 맨 아래 제어 줄: 수동 버튼 + 자동 차단 스위치 (서버 -> 파이 명령)
@@ -747,9 +766,6 @@ tiles = {
     "equip": Tile(cams, "equip", "설비 CAM", "설비 Pi · RGB", ["green", "yellow", "red"], equip_video, "right"),
     "thermal": Tile(cams, "thermal", "열화상 CAM", "설비 Pi · MLX90640", ["green", "yellow", "red"], equip_video, "left"),
 }
-for k, t in tiles.items():
-    r, c = GRID[k]
-    t.card.grid(row=r, column=c, sticky="nsew", padx=5, pady=5)
 temp_label = ctk.CTkLabel(tiles["thermal"].row, text="— °C", font=font_num, text_color=ACCENT)
 temp_label.pack(side="right")
 
@@ -780,6 +796,7 @@ write(log_box, "수신한 메시지가 없습니다.", "time")
 
 show_events()
 show_equip()
+layout_tiles()
 
 # ---------------- 시작 ----------------
 
