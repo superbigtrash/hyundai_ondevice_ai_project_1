@@ -8,6 +8,9 @@
 ```
 Project_facility/
 ├─ Fire_safety_facilities.py             Pi에서 실행하는 메인 프로그램 (판정 · 장치 제어 · MQTT · 브라우저 화면). Pi에는 new_match4.py로 올린다
+├─ C_256_int8_ncnn_model/                사람 탐지 모델 (YOLO26n, 입력 256, ncnn INT8)
+│  ├─ model.ncnn.bin · model.ncnn.param  가중치 · 구조
+│  └─ metadata.yaml                      클래스 이름, 입력 크기
 ├─ 배선/
 │  └─ 아두이노+Pi최종배선.pdf            전체 배선도와 연결표
 ├─ arduino_motor_voice/
@@ -66,6 +69,10 @@ RGB 카메라 ─→ Pi        └USB→ Arduino ──→ L293D ─→ DC 모�
 
 - 32×24는 해상도가 낮아 작은 열원이 1~3픽셀로 깜빡인다. 좁은 열원을 볼 때는 `--min-pixels`를 줄이고, 오탐이 늘면 키운다.
 - `--rgb-weights`로 불꽃 인식 모델을 주면, 화재 의심일 때만 RGB로 한 번 더 확인한다. 주지 않으면 열 판정만으로 상태 2가 된다.
+
+## 사람 탐지 모델
+
+`C_256_int8_ncnn_model`은 현장 파트와 같은 모델이다. 5클래스(helmet, no_helmet, vest, no_vest, person) 중 설비에서는 **`person`만** 써서, 열화상 위험구역에 사람이 들어왔는지 본다 (최소 확신도 0.25, ByteTrack 추적, 1.5초 이상 머물면 경고). 사람 인식 결과는 상태 · 모터 · 부저에는 영향을 주지 않는다. 모델 폴더는 실행 파일과 같은 폴더에 둔다.
 
 ## 실행 (Pi)
 
